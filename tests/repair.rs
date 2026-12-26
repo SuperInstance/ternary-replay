@@ -35,7 +35,7 @@ fn a_cut_or_empty_replay_is_not_a_pass() {
 fn saved_text_loads_back_whole() {
     let alphabet = ['a', ':', ';', ',', '=', '%', '2', 'é', '\n', ' '];
     let mut rng = SeedRng::new(11);
-    let mut text = |rng: &mut SeedRng| -> String {
+    let text = |rng: &mut SeedRng| -> String {
         (0..rng.next_u64() % 6)
             .map(|_| alphabet[(rng.next_u64() % alphabet.len() as u64) as usize])
             .collect()
