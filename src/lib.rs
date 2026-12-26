@@ -386,7 +386,7 @@ impl ReplayComparison {
             .filter(|(sa, sb)| sa.signal == sb.signal)
             .count();
 
-        let match_rate = (total > 0).then(|| matching as f64 / total as f64);
+        let match_rate = (total > 0).then_some(matching as f64 / total as f64);
 
         ComparisonResult {
             name_a: a.name.clone(),
