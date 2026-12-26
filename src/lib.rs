@@ -117,11 +117,20 @@ impl SeedRng {
     /// Create a new RNG from a seed.
     pub fn new(seed: u64) -> Self {
         SeedRng {
-            state: if seed == 0 { 1 } else { seed },
+            state: Self::state_for(seed),
         }
     }
 
     /// Generate the next u64.
+    /// Xorshift cannot start at zero, so seed 0 gets its own constant.
+    fn state_for(seed: u64) -> u64 {
+        if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        }
+    }
+
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.state;
         x ^= x << 13;
@@ -142,7 +151,7 @@ impl SeedRng {
 
     /// Generate a bool.
     pub fn next_bool(&mut self) -> bool {
-        self.next_u64() % 2 == 0
+        self.next_u64() & 1 == 0
     }
 
     /// Get the current state.
@@ -152,7 +161,7 @@ impl SeedRng {
 
     /// Reset to original seed.
     pub fn reset(&mut self, seed: u64) {
-        self.state = if seed == 0 { 1 } else { seed };
+        self.state = Self::state_for(seed);
     }
 }
 
@@ -173,21 +182,23 @@ impl SeedManager {
     }
 
     /// Register a seed with a name.
-    pub fn register(&mut self, name: impl Into<String>, seed: u64) {
-        self.seeds.insert(name.into(), seed);
+    pub fn register(&mut self, name: impl Into<String>, seed: u64) -> Option<u64> {
+        self.seeds.insert(name.into(), seed)
     }
 
-    /// Generate and register a new seed.
+    /// A new `seed_N` entry. Names that are already registered are skipped.
     pub fn generate(&mut self) -> (String, u64) {
-        let name = format!("seed_{}", self.counter);
-        // Simple deterministic generation
-        let seed = self.counter.wrapping_mul(0x5851F42D4C957F2D);
-        self.seeds.insert(name.clone(), seed);
-        self.counter += 1;
-        (name, seed)
+        loop {
+            let name = format!("seed_{}", self.counter);
+            let seed = self.counter.wrapping_mul(0x5851F42D4C957F2D);
+            self.counter = self.counter.wrapping_add(1);
+            if !self.seeds.contains_key(&name) {
+                self.seeds.insert(name.clone(), seed);
+                return (name, seed);
+            }
+        }
     }
 
-    /// Get a seed by name.
     pub fn get(&self, name: &str) -> Option<u64> {
         self.seeds.get(name).copied()
     }
@@ -219,6 +230,43 @@ impl Default for SeedManager {
     }
 }
 
+/// Most steps one engine will generate or check.
+pub const MAX_STEPS: usize = 1 << 24;
+
+/// Why a replay or a generation was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayError {
+    /// The recorded signal is not what the seed produces at this step.
+    Mismatch {
+        step: usize,
+        recorded: TernarySignal,
+        generated: TernarySignal,
+    },
+    /// More steps than the engine's limit.
+    TooLong { steps: usize, max: usize },
+    /// The recording has no steps.
+    Empty,
+}
+
+impl std::fmt::Display for ReplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mismatch {
+                step,
+                recorded,
+                generated,
+            } => write!(
+                f,
+                "step {step}: recorded {recorded:?}, the seed gives {generated:?}"
+            ),
+            Self::TooLong { steps, max } => write!(f, "{steps} steps is over the limit of {max}"),
+            Self::Empty => write!(f, "the recording has no steps"),
+        }
+    }
+}
+
+impl std::error::Error for ReplayError {}
+
 /// Engine for deterministic replay of experiments.
 #[derive(Debug, Clone)]
 pub struct ReplayEngine {
@@ -233,43 +281,70 @@ impl ReplayEngine {
         ReplayEngine {
             rng: SeedRng::new(seed),
             step_count: 0,
-            max_steps: usize::MAX,
+            max_steps: MAX_STEPS,
         }
     }
 
     /// Set max steps for replay.
     pub fn with_max_steps(mut self, max: usize) -> Self {
-        self.max_steps = max;
+        self.max_steps = max.min(MAX_STEPS);
         self
     }
 
-    /// Replay a recording from its seed.
-    pub fn replay(&mut self, recording: &Recording) -> Recording {
-        self.rng.reset(recording.seed);
-        self.step_count = 0;
-        let limit = self.max_steps.min(recording.steps.len());
-
-        let mut result = Recording::new(&recording.name, recording.seed);
-        for _ in 0..limit {
-            let signal = self.rng.next_ternary();
-            result.add_step(signal);
+    /// Check a recording against its seed: every signal is drawn again from
+    /// `recording.seed` and compared with what was recorded.
+    ///
+    /// `Ok` returns a copy of the recording, metadata included. The first
+    /// step that differs is reported as [`ReplayError::Mismatch`]. A recording
+    /// longer than the step limit is an error, not a partial pass. An empty
+    /// recording is an error too: there is nothing to check.
+    pub fn replay(&mut self, recording: &Recording) -> Result<Recording, ReplayError> {
+        self.reset(recording.seed);
+        if recording.is_empty() {
+            return Err(ReplayError::Empty);
+        }
+        self.check_len(recording.len())?;
+        for (step, recorded) in recording.steps.iter().enumerate() {
+            let generated = self.rng.next_ternary();
+            if generated != recorded.signal {
+                return Err(ReplayError::Mismatch {
+                    step,
+                    recorded: recorded.signal,
+                    generated,
+                });
+            }
             self.step_count += 1;
         }
-        result
+        Ok(recording.clone())
     }
 
-    /// Generate a recording from scratch using the seed.
-    pub fn generate(&mut self, name: impl Into<String>, seed: u64, steps: usize) -> Recording {
-        self.rng.reset(seed);
-        self.step_count = 0;
+    /// A new recording of `steps` signals drawn from `seed`.
+    pub fn generate(
+        &mut self,
+        name: impl Into<String>,
+        seed: u64,
+        steps: usize,
+    ) -> Result<Recording, ReplayError> {
+        self.reset(seed);
+        self.check_len(steps)?;
         let mut recording = Recording::new(name, seed);
-        let limit = self.max_steps.min(steps);
-        for _ in 0..limit {
+        for _ in 0..steps {
             let signal = self.rng.next_ternary();
             recording.add_step(signal);
             self.step_count += 1;
         }
-        recording
+        Ok(recording)
+    }
+
+    fn check_len(&self, steps: usize) -> Result<(), ReplayError> {
+        if steps > self.max_steps {
+            Err(ReplayError::TooLong {
+                steps,
+                max: self.max_steps,
+            })
+        } else {
+            Ok(())
+        }
     }
 
     /// Get steps completed.
@@ -291,7 +366,8 @@ pub struct ComparisonResult {
     pub name_b: String,
     pub total_steps: usize,
     pub matching_steps: usize,
-    pub match_rate: f64,
+    /// `None` when both recordings are empty.
+    pub match_rate: Option<f64>,
     pub score_diff: i64,
 }
 
@@ -310,11 +386,7 @@ impl ReplayComparison {
             .filter(|(sa, sb)| sa.signal == sb.signal)
             .count();
 
-        let match_rate = if total > 0 {
-            matching as f64 / total as f64
-        } else {
-            1.0
-        };
+        let match_rate = (total > 0).then(|| matching as f64 / total as f64);
 
         ComparisonResult {
             name_a: a.name.clone(),
@@ -341,7 +413,7 @@ impl ReplayComparison {
     }
 
     /// Compare signal distributions.
-    pub fn distribution_diff(a: &Recording, b: &Recording) -> (i32, i32, i32) {
+    pub fn distribution_diff(a: &Recording, b: &Recording) -> (i64, i64, i64) {
         let count_signals = |rec: &Recording| -> (usize, usize, usize) {
             let mut pos = 0;
             let mut neg = 0;
@@ -358,46 +430,86 @@ impl ReplayComparison {
         let (pa, na, nua) = count_signals(a);
         let (pb, nb, nub) = count_signals(b);
         (
-            pa as i32 - pb as i32,
-            na as i32 - nb as i32,
-            nua as i32 - nub as i32,
+            pa as i64 - pb as i64,
+            na as i64 - nb as i64,
+            nua as i64 - nub as i64,
         )
     }
 }
 
-/// Serialize a recording to a simple string format.
-pub fn serialize_recording(rec: &Recording) -> String {
-    let signals: Vec<i8> = rec.steps.iter().map(|s| s.signal.value()).collect();
-    format!(
-        "{}:{}:{}",
-        rec.name,
-        rec.seed,
-        signals
-            .iter()
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+/// Escape the characters that separate fields.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '%' | ':' | ';' | ',' | '=' | '\n' | '\r' => {
+                out.push_str(&format!("%{:02X}", c as u32));
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
-/// Deserialize a recording from string.
+fn unescape(text: &str) -> Option<String> {
+    let mut parts = text.split('%');
+    let mut out = parts.next()?.to_string();
+    for part in parts {
+        let hex = part.get(..2)?;
+        out.push(u8::from_str_radix(hex, 16).ok()? as char);
+        out.push_str(&part[2..]);
+    }
+    Some(out)
+}
+
+/// One line of text: `name:seed:signals`, followed by `:metadata` when any
+/// step has some (`step,key=value;...`).
+pub fn serialize_recording(rec: &Recording) -> String {
+    let signals: Vec<String> = rec
+        .steps
+        .iter()
+        .map(|s| s.signal.value().to_string())
+        .collect();
+    let mut out = format!("{}:{}:{}", escape(&rec.name), rec.seed, signals.join(","));
+    let mut metadata = Vec::new();
+    for (i, step) in rec.steps.iter().enumerate() {
+        let mut keys: Vec<&String> = step.metadata.keys().collect();
+        keys.sort();
+        for key in keys {
+            let value = &step.metadata[key];
+            metadata.push(format!("{i},{}={}", escape(key), escape(value)));
+        }
+    }
+    if !metadata.is_empty() {
+        out.push(':');
+        out.push_str(&metadata.join(";"));
+    }
+    out
+}
+
+/// Read a line written by [`serialize_recording`]. `None` if it is malformed.
+///
+/// Step indices are the positions in the signal list.
 pub fn deserialize_recording(s: &str) -> Option<Recording> {
-    let parts: Vec<&str> = s.splitn(3, ':').collect();
-    if parts.len() != 3 {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 3 && parts.len() != 4 {
         return None;
     }
-    let name = parts[0].to_string();
     let seed: u64 = parts[1].parse().ok()?;
-    let signals_part = parts[2];
-
-    let mut rec = Recording::new(name, seed);
-    if signals_part.is_empty() {
-        return Some(rec);
+    let mut rec = Recording::new(unescape(parts[0])?, seed);
+    if !parts[2].is_empty() {
+        for token in parts[2].split(',') {
+            let v: i8 = token.trim().parse().ok()?;
+            rec.add_step(TernarySignal::from_value(v)?);
+        }
     }
-    for token in signals_part.split(',') {
-        let v: i8 = token.trim().parse().ok()?;
-        let signal = TernarySignal::from_value(v)?;
-        rec.add_step(signal);
+    if let Some(metadata) = parts.get(3) {
+        for entry in metadata.split(';') {
+            let (index, pair) = entry.split_once(',')?;
+            let (key, value) = pair.split_once('=')?;
+            let step = rec.steps.get_mut(index.parse::<usize>().ok()?)?;
+            step.metadata.insert(unescape(key)?, unescape(value)?);
+        }
     }
     Some(rec)
 }
@@ -535,7 +647,7 @@ mod tests {
     #[test]
     fn test_replay_engine_generate() {
         let mut engine = ReplayEngine::new(42);
-        let rec = engine.generate("test", 42, 10);
+        let rec = engine.generate("test", 42, 10).unwrap();
         assert_eq!(rec.len(), 10);
         assert_eq!(rec.seed, 42);
     }
@@ -544,43 +656,43 @@ mod tests {
     fn test_replay_engine_determinism() {
         let mut engine1 = ReplayEngine::new(42);
         let mut engine2 = ReplayEngine::new(42);
-        let rec1 = engine1.generate("a", 42, 100);
-        let rec2 = engine2.generate("b", 42, 100);
+        let rec1 = engine1.generate("a", 42, 100).unwrap();
+        let rec2 = engine2.generate("b", 42, 100).unwrap();
         assert!(ReplayComparison::are_identical(&rec1, &rec2));
     }
 
     #[test]
     fn test_replay_engine_max_steps() {
         let mut engine = ReplayEngine::new(42).with_max_steps(5);
-        let rec = engine.generate("test", 42, 100);
-        assert_eq!(rec.len(), 5);
+        assert!(engine.generate("test", 42, 100).is_err());
+        assert_eq!(engine.generate("test", 42, 5).unwrap().len(), 5);
     }
 
     #[test]
     fn test_replay_engine_replay() {
         let mut engine = ReplayEngine::new(42);
-        let original = engine.generate("orig", 42, 20);
-        let replayed = engine.replay(&original);
+        let original = engine.generate("orig", 42, 20).unwrap();
+        let replayed = engine.replay(&original).unwrap();
         assert!(ReplayComparison::are_identical(&original, &replayed));
     }
 
     #[test]
     fn test_comparison_identical() {
         let mut engine = ReplayEngine::new(42);
-        let a = engine.generate("a", 42, 50);
-        let b = engine.generate("b", 42, 50);
+        let a = engine.generate("a", 42, 50).unwrap();
+        let b = engine.generate("b", 42, 50).unwrap();
         let result = ReplayComparison::compare(&a, &b);
-        assert_eq!(result.match_rate, 1.0);
+        assert_eq!(result.match_rate, Some(1.0));
         assert_eq!(result.matching_steps, 50);
     }
 
     #[test]
     fn test_comparison_different() {
         let mut engine = ReplayEngine::new(42);
-        let a = engine.generate("a", 42, 50);
-        let b = engine.generate("b", 99, 50);
+        let a = engine.generate("a", 42, 50).unwrap();
+        let b = engine.generate("b", 99, 50).unwrap();
         let result = ReplayComparison::compare(&a, &b);
-        assert!(result.match_rate < 1.0);
+        assert!(result.match_rate < Some(1.0));
     }
 
     #[test]
@@ -622,3 +734,7 @@ mod tests {
         assert!(rec2.is_empty());
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
