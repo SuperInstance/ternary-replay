@@ -334,7 +334,10 @@ impl ReplayComparison {
         if a.steps.len() != b.steps.len() {
             return false;
         }
-        a.steps.iter().zip(b.steps.iter()).all(|(sa, sb)| sa.signal == sb.signal)
+        a.steps
+            .iter()
+            .zip(b.steps.iter())
+            .all(|(sa, sb)| sa.signal == sb.signal)
     }
 
     /// Compare signal distributions.
@@ -365,7 +368,16 @@ impl ReplayComparison {
 /// Serialize a recording to a simple string format.
 pub fn serialize_recording(rec: &Recording) -> String {
     let signals: Vec<i8> = rec.steps.iter().map(|s| s.signal.value()).collect();
-    format!("{}:{}:{}", rec.name, rec.seed, signals.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","))
+    format!(
+        "{}:{}:{}",
+        rec.name,
+        rec.seed,
+        signals
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    )
 }
 
 /// Deserialize a recording from string.
@@ -435,7 +447,10 @@ mod tests {
         let mut rec = Recording::new("test", 42);
         rec.add_step(TernarySignal::Positive);
         rec.add_step(TernarySignal::Neutral);
-        assert_eq!(rec.signals(), vec![TernarySignal::Positive, TernarySignal::Neutral]);
+        assert_eq!(
+            rec.signals(),
+            vec![TernarySignal::Positive, TernarySignal::Neutral]
+        );
     }
 
     #[test]
@@ -579,7 +594,7 @@ mod tests {
         rec_b.add_step(TernarySignal::Neutral);
 
         let (dp, dn, dneu) = ReplayComparison::distribution_diff(&rec_a, &rec_b);
-        assert_eq!(dp, 2);  // 2 - 0
+        assert_eq!(dp, 2); // 2 - 0
         assert_eq!(dn, -1); // 0 - 1
         assert_eq!(dneu, -1); // 0 - 1
     }
